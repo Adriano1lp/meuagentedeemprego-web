@@ -6,14 +6,20 @@ import {
   COVER_LETTER_COMPANY_REQUIRED,
   COVER_LETTER_FAILED,
   COVER_LETTER_LOGIN_REQUIRED,
+  COVER_LETTER_OBJECT_URL_REVOKE_DELAY_MS,
   COVER_LETTER_PATH,
   COVER_LETTER_QUOTA,
   COVER_LETTER_SESSION_EXPIRED,
+  coverLetterCompanyToSend,
+  coverLetterDownloadFileName,
   coverLetterErrorLeaksInternals,
   coverLetterFileName,
+  isCoverLetterCompanyTooLongError,
   isCoverLetterCvContextError,
   isCoverLetterEmptyCompanyError,
+  limitCoverLetterCompanyInput,
   parseCoverLetterResponse,
+  triggerCoverLetterDownload,
 } from '../api/coverLetter';
 
 const letterBody = {
@@ -65,12 +71,134 @@ describe('classificacao do 400 da carta', () => {
     };
 
     expect(isCoverLetterEmptyCompanyError(emptyCompany)).toBe(true);
+    expect(isCoverLetterCompanyTooLongError(emptyCompany)).toBe(false);
     expect(isCoverLetterCvContextError(emptyCompany)).toBe(false);
     expect(isCoverLetterCvContextError(missingEmbeddings)).toBe(true);
     expect(isCoverLetterCvContextError(missingContext)).toBe(true);
     expect(isCoverLetterCvContextError({ status: 400, body: { detail: 'outro' } })).toBe(
       false,
     );
+  });
+
+  it('empresa longa é validação e 5xx nunca vira aviso de currículo', () => {
+    const pydantic = {
+      status: 400,
+      body: {
+        detail: [
+          {
+            type: 'string_too_long',
+            loc: ['body', 'empresa'],
+            msg: 'String should have at most 100 characters',
+            input: 'NAO-EXIBIR',
+            ctx: { max_length: 100 },
+          },
+        ],
+      },
+    };
+    const portuguese = {
+      status: 400,
+      body: { detail: 'A empresa pode ter no maximo 100 caracteres' },
+    };
+    const server = {
+      status: 500,
+      body: {
+        detail:
+          'Curriculo nao esta pronto. Embeddings do usuario nao encontrados. Nome da empresa nao pode ser vazio.',
+      },
+    };
+    const offline = { status: 0, body: null };
+
+    expect(isCoverLetterCompanyTooLongError(pydantic)).toBe(true);
+    expect(isCoverLetterCvContextError(pydantic)).toBe(false);
+    expect(isCoverLetterCompanyTooLongError(portuguese)).toBe(true);
+    expect(isCoverLetterCvContextError(portuguese)).toBe(false);
+    expect(isCoverLetterCvContextError(server)).toBe(false);
+    expect(isCoverLetterEmptyCompanyError(server)).toBe(false);
+    expect(isCoverLetterCompanyTooLongError(server)).toBe(false);
+    expect(isCoverLetterCvContextError(offline)).toBe(false);
+    expect(isCoverLetterEmptyCompanyError(offline)).toBe(false);
+  });
+});
+
+describe('empresa enviada e nome do arquivo', () => {
+  it('corta em 100 no campo e no POST', () => {
+    expect(limitCoverLetterCompanyInput('A'.repeat(150))).toBe('A'.repeat(100));
+    expect(limitCoverLetterCompanyInput(`  ${'B'.repeat(50)}  `)).toBe(
+      `  ${'B'.repeat(50)}  `,
+    );
+    expect(coverLetterCompanyToSend('A'.repeat(150))).toBe('A'.repeat(100));
+    expect(coverLetterCompanyToSend(`  ${'C'.repeat(150)}`)).toBe('C'.repeat(98));
+    expect(coverLetterCompanyToSend('  Acme  ')).toBe('Acme');
+  });
+
+  it('monta o arquivo com a empresa e sem caractere inválido', () => {
+    expect(coverLetterDownloadFileName('Acme')).toBe(
+      'Carta de apresentação para Acme.pdf',
+    );
+    const hostile = coverLetterDownloadFileName('Acme/Beta: <b>x</b>');
+    expect(hostile).toBe('Carta de apresentação para AcmeBeta bxb.pdf');
+    expect(hostile).not.toMatch(/[<>:"/\\|?*\u0000-\u001F]/);
+    expect(coverLetterDownloadFileName('///')).toBe('carta.pdf');
+    expect(coverLetterDownloadFileName('...')).toBe('carta.pdf');
+  });
+
+  it('revoga a object URL só depois do clique', () => {
+    const order: string[] = [];
+    const scheduled: { run: (() => void) | null } = { run: null };
+    const pdf = new TextEncoder().encode('%PDF-1.4\ncarta');
+    const bytes = pdf.buffer.slice(pdf.byteOffset, pdf.byteOffset + pdf.byteLength);
+
+    triggerCoverLetterDownload(bytes, 'Carta de apresentação para Acme.pdf', {
+      createObjectUrl: () => 'blob:carta',
+      clickAnchor: (anchor) => {
+        order.push('click');
+        expect(anchor.download).toBe('Carta de apresentação para Acme.pdf');
+        expect(order).not.toContain('revoke');
+      },
+      revokeObjectUrl: (url) => {
+        order.push('revoke');
+        expect(url).toBe('blob:carta');
+      },
+      scheduleRevoke: (run) => {
+        order.push('schedule');
+        scheduled.run = run;
+      },
+    });
+
+    expect(order).toEqual(['click', 'schedule']);
+    if (!scheduled.run) {
+      throw new Error('revoke nao foi agendado');
+    }
+    scheduled.run();
+    expect(order).toEqual(['click', 'schedule', 'revoke']);
+    expect(document.body.querySelector('a')).toBeNull();
+  });
+
+  it('o revoke padrão não corre no mesmo turno do clique', () => {
+    vi.useFakeTimers();
+    try {
+      const order: string[] = [];
+      const pdf = new TextEncoder().encode('%PDF-1.4\ncarta');
+      const bytes = pdf.buffer.slice(pdf.byteOffset, pdf.byteOffset + pdf.byteLength);
+      triggerCoverLetterDownload(bytes, 'Acme.pdf', {
+        createObjectUrl: () => 'blob:adiado',
+        clickAnchor: () => {
+          order.push('click');
+        },
+        revokeObjectUrl: () => {
+          order.push('revoke');
+        },
+      });
+      expect(order).toEqual(['click']);
+      expect(document.body.querySelector('a[download]')).not.toBeNull();
+      vi.advanceTimersByTime(COVER_LETTER_OBJECT_URL_REVOKE_DELAY_MS - 1);
+      expect(order).toEqual(['click']);
+      vi.advanceTimersByTime(1);
+      expect(order).toEqual(['click', 'revoke']);
+      expect(document.body.querySelector('a[download]')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -101,6 +229,21 @@ describe('api.createCoverLetter', () => {
     expect(result.texto_resposta).toContain('\n\n');
     expect(result.user_id).toBe('user-1');
     expect(fetchImpl).toHaveBeenCalledOnce();
+
+    const longFetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      expect(JSON.parse(String(init?.body))).toEqual({ empresa: 'D'.repeat(100) });
+      return new Response(JSON.stringify(letterBody), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+    const longApi = createApiClient({
+      baseUrl: 'https://api.example.test',
+      fetchImpl: longFetch,
+      getToken: () => 'jwt-memoria',
+    });
+    await longApi.createCoverLetter('D'.repeat(150));
+    expect(longFetch).toHaveBeenCalledOnce();
   });
 
   it('sem JWT ou empresa vazia nao chama a API', async () => {

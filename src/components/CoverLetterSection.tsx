@@ -3,7 +3,9 @@ import { Link } from 'react-router-dom';
 
 import { ApiError } from '../api/client';
 import {
+  COVER_LETTER_COMPANY_MAX,
   COVER_LETTER_COMPANY_REQUIRED,
+  COVER_LETTER_COMPANY_TOO_LONG,
   COVER_LETTER_COPY_FAILED,
   COVER_LETTER_COPY_SUCCESS,
   COVER_LETTER_CV_GUIDANCE,
@@ -14,12 +16,17 @@ import {
   COVER_LETTER_QUOTA,
   COVER_LETTER_RATE_LIMIT,
   COVER_LETTER_STATUS_CHECK_FAILED,
+  coverLetterCompanyToSend,
+  coverLetterDownloadFileName,
   coverLetterFileName,
+  isCoverLetterCompanyTooLongError,
   isCoverLetterCvContextError,
   isCoverLetterEmptyCompanyError,
+  limitCoverLetterCompanyInput,
   safeCoverLetterDownloadMessage,
+  triggerCoverLetterDownload,
 } from '../api/coverLetter';
-import { isPdfMagic, triggerBrowserDownload } from '../api/processar';
+import { isPdfMagic } from '../api/processar';
 import { useAuth } from '../auth/AuthContext';
 import { APP_CURRICULUM } from '../auth/returnTo';
 import { Alert, AlertDescription, AlertTitle } from './ui/alert';
@@ -30,9 +37,11 @@ import { Label } from './ui/label';
 type CoverLetterPhase =
   | { kind: 'idle' }
   | { kind: 'loading' }
-  | { kind: 'ready'; text: string; pdfUrl: string }
+  | { kind: 'ready'; text: string; pdfUrl: string; company: string }
   | { kind: 'error'; message: string }
   | { kind: 'quota'; message: string };
+
+type CompanyFieldError = 'required' | 'long' | null;
 
 type CopyFeedback = 'success' | 'error' | null;
 
@@ -62,7 +71,7 @@ export function CoverLetterSection({
   const [downloading, setDownloading] = useState(false);
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [downloadSuccess, setDownloadSuccess] = useState(false);
-  const [companyInvalid, setCompanyInvalid] = useState(false);
+  const [companyFieldError, setCompanyFieldError] = useState<CompanyFieldError>(null);
   const [cvBlocked, setCvBlocked] = useState(false);
   const [rechecking, setRechecking] = useState(false);
   const generateLock = useRef(false);
@@ -105,12 +114,12 @@ export function CoverLetterSection({
     const timer = window.setTimeout(() => {
       if (cvBlocked) {
         gateRef.current?.focus();
-      } else if (companyInvalid && !company) {
+      } else if (companyFieldError) {
         companyErrorRef.current?.focus();
       }
     }, 0);
     return () => window.clearTimeout(timer);
-  }, [standalone, phase.kind, cvBlocked, companyInvalid, company, focusTick]);
+  }, [standalone, phase.kind, cvBlocked, companyFieldError, focusTick]);
 
   function showQuota() {
     setPhase({ kind: 'quota', message: COVER_LETTER_QUOTA });
@@ -126,9 +135,12 @@ export function CoverLetterSection({
     if (generateLock.current || downloading || rechecking) {
       return;
     }
-    if (!company) {
+    const submitted = coverLetterCompanyToSend(
+      standalone ? empresaInput : (companyName ?? ''),
+    );
+    if (!submitted) {
       if (standalone) {
-        setCompanyInvalid(true);
+        setCompanyFieldError('required');
         setFocusTick((tick) => tick + 1);
       }
       return;
@@ -168,11 +180,12 @@ export function CoverLetterSection({
 
       setPhase({ kind: 'loading' });
       setFocusTick((tick) => tick + 1);
-      const result = await api.createCoverLetter(company);
+      const result = await api.createCoverLetter(submitted);
       setPhase({
         kind: 'ready',
         text: result.texto_resposta,
         pdfUrl: result.pdf_url,
+        company: submitted,
       });
       setFocusTick((tick) => tick + 1);
     } catch (cause) {
@@ -185,19 +198,53 @@ export function CoverLetterSection({
         return;
       }
       if (standalone && cause instanceof ApiError && cause.status === 429) {
+        setCvBlocked(false);
         showError(COVER_LETTER_RATE_LIMIT);
         return;
       }
-      if (standalone && cause instanceof ApiError && isCoverLetterCvContextError(cause)) {
+      if (
+        standalone &&
+        cause instanceof ApiError &&
+        cause.status === 400 &&
+        isCoverLetterCvContextError(cause)
+      ) {
+        setCompanyFieldError(null);
         setCvBlocked(true);
         setPhase({ kind: 'idle' });
         setFocusTick((tick) => tick + 1);
         return;
       }
-      if (standalone && cause instanceof ApiError && isCoverLetterEmptyCompanyError(cause)) {
-        setCompanyInvalid(true);
+      if (
+        standalone &&
+        cause instanceof ApiError &&
+        cause.status === 400 &&
+        isCoverLetterEmptyCompanyError(cause)
+      ) {
+        setCvBlocked(false);
+        setCompanyFieldError('required');
         setPhase({ kind: 'idle' });
         setFocusTick((tick) => tick + 1);
+        return;
+      }
+      if (
+        standalone &&
+        cause instanceof ApiError &&
+        cause.status === 400 &&
+        isCoverLetterCompanyTooLongError(cause)
+      ) {
+        setCvBlocked(false);
+        setCompanyFieldError('long');
+        setPhase({ kind: 'idle' });
+        setFocusTick((tick) => tick + 1);
+        return;
+      }
+      if (
+        standalone &&
+        cause instanceof ApiError &&
+        (cause.status === 0 || cause.status >= 500)
+      ) {
+        setCvBlocked(false);
+        showError(COVER_LETTER_FAILED);
         return;
       }
       if (standalone && cause instanceof ApiError && (cause.status === 402 || cause.quota)) {
@@ -242,8 +289,9 @@ export function CoverLetterSection({
     if (phase.kind !== 'ready' || downloadLock.current || generating) {
       return;
     }
-    const fileName = coverLetterFileName(phase.pdfUrl);
-    if (!fileName) {
+    const remoteName = coverLetterFileName(phase.pdfUrl);
+    const saveAs = coverLetterDownloadFileName(phase.company);
+    if (!remoteName) {
       setDownloadSuccess(false);
       setDownloadError(COVER_LETTER_DOWNLOAD_FAILED);
       return;
@@ -253,12 +301,12 @@ export function CoverLetterSection({
     setDownloadError(null);
     setDownloadSuccess(false);
     try {
-      const bytes = await api.downloadUserFile(fileName);
+      const bytes = await api.downloadUserFile(remoteName);
       if (!isPdfMagic(bytes)) {
         setDownloadError(COVER_LETTER_PDF_INVALID);
         return;
       }
-      triggerBrowserDownload(bytes, fileName);
+      triggerCoverLetterDownload(bytes, saveAs);
       setDownloadSuccess(true);
     } catch (cause) {
       if (cause instanceof ApiError && cause.outdated) {
@@ -295,7 +343,7 @@ export function CoverLetterSection({
     }
   }
 
-  const companyErrorVisible = standalone && companyInvalid && !company;
+  const companyErrorVisible = standalone && companyFieldError !== null;
   const describedBy = standalone
     ? [hintId, companyErrorVisible ? companyErrorId : null, showGate ? gateId : null]
         .filter(Boolean)
@@ -332,16 +380,17 @@ export function CoverLetterSection({
               name="empresa"
               data-testid="cover-letter-company"
               value={empresaInput}
+              maxLength={COVER_LETTER_COMPANY_MAX}
               autoComplete="organization"
               aria-required="true"
               aria-invalid={companyErrorVisible}
               aria-describedby={describedBy}
               className="w-full"
               onChange={(event) => {
-                const next = event.target.value;
+                const next = limitCoverLetterCompanyInput(event.target.value);
                 setEmpresaInput(next);
                 if (next.trim()) {
-                  setCompanyInvalid(false);
+                  setCompanyFieldError(null);
                 }
               }}
               onKeyDown={(event) => {
@@ -365,7 +414,9 @@ export function CoverLetterSection({
                 aria-live="polite"
                 className="text-sm text-destructive outline-none"
               >
-                {COVER_LETTER_COMPANY_REQUIRED}
+                {companyFieldError === 'long'
+                  ? COVER_LETTER_COMPANY_TOO_LONG
+                  : COVER_LETTER_COMPANY_REQUIRED}
               </p>
             ) : null}
           </div>
@@ -440,9 +491,14 @@ export function CoverLetterSection({
               : 'mt-4 rounded-lg border border-border bg-muted p-4 outline-none'
           }
         >
-          <h4 id={titleId} className="font-display text-lg font-semibold break-words">
-            Carta de apresentação
-            {company ? ` para ${company}` : ''}
+          <h4
+            id={titleId}
+            data-testid="cover-letter-title"
+            className="font-display text-lg font-semibold break-words"
+          >
+            {phase.company
+              ? `Carta de apresentação para ${phase.company}`
+              : 'Carta de apresentação'}
           </h4>
           <pre
             data-testid="cover-letter-text"

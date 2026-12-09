@@ -6,10 +6,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import {
   COVER_LETTER_COMPANY_REQUIRED,
+  COVER_LETTER_COMPANY_TOO_LONG,
   COVER_LETTER_CV_GUIDANCE,
   COVER_LETTER_FAILED,
   COVER_LETTER_RATE_LIMIT,
   COVER_LETTER_STATUS_CHECK_FAILED,
+  coverLetterDownloadFileName,
 } from '../api/coverLetter';
 import { AuthProvider } from '../auth/AuthContext';
 
@@ -317,10 +319,19 @@ describe('Carta avulsa só com a empresa', () => {
     expect(screen.queryByLabelText(/cargo/i)).not.toBeInTheDocument();
     expectNoSecrets(document.body.textContent ?? '');
 
+    const order: string[] = [];
     const createObjectURL = vi.fn(() => 'blob:carta-acme');
-    const revokeObjectURL = vi.fn();
+    const revokeObjectURL = vi.fn(() => {
+      order.push('revoke');
+    });
     Object.assign(URL, { createObjectURL, revokeObjectURL });
-    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (
+      this: HTMLAnchorElement,
+    ) {
+      order.push('click');
+      expect(revokeObjectURL).not.toHaveBeenCalled();
+      expect(this.download).toBe(coverLetterDownloadFileName('Acme'));
+    });
 
     expect(harness.coverCalls).toHaveLength(1);
     const call = harness.coverCalls[0];
@@ -345,7 +356,13 @@ describe('Carta avulsa só com a empresa', () => {
     expect(new Headers(harness.fileCalls[0].init?.headers).get('Authorization')).toBe(
       'Bearer jwt-login',
     );
+    await waitFor(() => {
+      expect(order).toEqual(['click', 'revoke']);
+    });
     expect(revokeObjectURL).toHaveBeenCalledWith('blob:carta-acme');
+    expect(screen.getByTestId('cover-letter-title')).toHaveTextContent(
+      'Carta de apresentação para Acme',
+    );
   });
 
   it('400 de currículo mostra a mesma orientação, sem texto técnico', async () => {
@@ -377,35 +394,150 @@ describe('Carta avulsa só com a empresa', () => {
     expect(harness.coverCalls).toHaveLength(1);
   });
 
-  it('500 preserva o que foi digitado', async () => {
-    const harness = createHarness({
-      coverLetter: () =>
-        jsonResponse(
-          { detail: 'Erro interno ao gerar carta de apresentacao. File "/app/main.py"' },
-          500,
-        ),
-    });
+  it('colar 150 caracteres trava em 100 e o POST não passa disso', async () => {
+    const harness = createHarness();
     const user = userEvent.setup();
     renderApp(harness.fetchImpl);
     await login(user);
     await openCarta(user);
-    await user.type(companyField(), 'Empresa Alfa');
+
+    const input = companyField();
+    expect(input).toHaveAttribute('maxlength', '100');
+    const pasted = 'E'.repeat(150);
+    await user.click(input);
+    await user.paste(pasted);
+    expect(input).toHaveValue('E'.repeat(100));
+
+    fireEvent.change(input, { target: { value: 'F'.repeat(150) } });
+    expect(input).toHaveValue('F'.repeat(100));
+
+    await user.click(screen.getByTestId('cover-letter-generate'));
+    await waitFor(() => {
+      expect(harness.coverCalls).toHaveLength(1);
+    });
+    const body = JSON.parse(String(harness.coverCalls[0].init?.body)) as {
+      empresa: string;
+    };
+    expect(body.empresa).toBe('F'.repeat(100));
+    expect(body.empresa.length).toBe(100);
+    expect(Object.keys(body)).toEqual(['empresa']);
+  });
+
+  it('400 de empresa vazia ou longa mostra validação e não o aviso de CV', async () => {
+    const secret = 'NAO-EXIBIR-150-cv_file-object_key';
+    const cases: Array<{ detail: unknown; message: string }> = [
+      {
+        detail: 'Nome da empresa nao pode ser vazio. POST /users/me/cover-letter cv_file',
+        message: COVER_LETTER_COMPANY_REQUIRED,
+      },
+      {
+        detail: [
+          {
+            type: 'string_too_long',
+            loc: ['body', 'empresa'],
+            msg: 'String should have at most 100 characters',
+            input: secret,
+            ctx: { max_length: 100 },
+          },
+        ],
+        message: COVER_LETTER_COMPANY_TOO_LONG,
+      },
+    ];
+
+    for (const item of cases) {
+      cleanup();
+      window.localStorage.clear();
+      window.sessionStorage.clear();
+      const harness = createHarness({
+        coverLetter: () => jsonResponse({ detail: item.detail }, 400),
+      });
+      const user = userEvent.setup();
+      renderApp(harness.fetchImpl);
+      await login(user);
+      await openCarta(user);
+      await user.type(companyField(), 'Acme');
+      await user.click(screen.getByTestId('cover-letter-generate'));
+
+      const error = await screen.findByTestId('cover-letter-company-error');
+      expect(error).toHaveTextContent(item.message);
+      expect(screen.queryByTestId('cover-letter-cv-gate')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('cover-letter-error')).not.toBeInTheDocument();
+      expect(screen.queryByTestId('cover-letter-retry')).not.toBeInTheDocument();
+      const visible = document.body.textContent ?? '';
+      expect(visible).not.toMatch(
+        /string should have|string_too_long|\/users\/me|cv_file|object_key|NAO-EXIBIR/i,
+      );
+      expect(companyField()).toHaveValue('Acme');
+    }
+  });
+
+  it('título e arquivo usam a empresa enviada, como texto puro', async () => {
+    const hostile = 'Acme/Beta: <b>x</b>';
+    const harness = createHarness();
+    const user = userEvent.setup();
+    renderApp(harness.fetchImpl);
+    await login(user);
+    await openCarta(user);
+    await user.type(companyField(), hostile);
     await user.click(screen.getByTestId('cover-letter-generate'));
 
-    const error = await screen.findByTestId('cover-letter-error');
-    expect(error).toHaveTextContent(COVER_LETTER_FAILED);
-    expect(error).toHaveAttribute('aria-live', 'polite');
-    expect(error.textContent).not.toMatch(/main\.py|\/users\/me|apresentacao/i);
-    expect(companyField()).toHaveValue('Empresa Alfa');
+    const title = await screen.findByTestId('cover-letter-title');
+    expect(title.textContent).toBe(`Carta de apresentação para ${hostile}`);
+    expect(title.querySelector('*')).toBeNull();
+    expect(title.innerHTML).not.toMatch(/<b|<script|<img/i);
+    expect(title.innerHTML.toLowerCase()).not.toContain('dangerouslysetinnerhtml');
+
+    await user.clear(companyField());
+    await user.type(companyField(), 'Outra Empresa');
+    expect(screen.getByTestId('cover-letter-title').textContent).toBe(
+      `Carta de apresentação para ${hostile}`,
+    );
+
+    const downloads: string[] = [];
+    const order: string[] = [];
+    const createObjectURL = vi.fn(() => 'blob:carta-hostile');
+    const revokeObjectURL = vi.fn(() => {
+      order.push('revoke');
+    });
+    Object.assign(URL, { createObjectURL, revokeObjectURL });
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (
+      this: HTMLAnchorElement,
+    ) {
+      order.push('click');
+      downloads.push(this.download);
+      expect(revokeObjectURL).not.toHaveBeenCalled();
+    });
+
+    await user.click(screen.getByTestId('cover-letter-download'));
+    expect(await screen.findByTestId('cover-letter-download-success')).toBeInTheDocument();
+    expect(downloads).toEqual([coverLetterDownloadFileName(hostile)]);
+    expect(downloads[0]).not.toMatch(/[<>:"/\\|?*]/);
+    expect(downloads[0]).not.toContain('Outra');
+    expect(harness.fileCalls[0]?.url).toContain('/users/me/files/carta-acme.pdf');
     await waitFor(() => {
-      expect(document.activeElement).toBe(error);
+      expect(order).toEqual(['click', 'revoke']);
     });
   });
 
-  it('falha de rede preserva o que foi digitado', async () => {
+  it('500 preserva o que foi digitado, oferece retry e não pede o CV', async () => {
+    let attempts = 0;
     const harness = createHarness({
       coverLetter: () => {
-        throw new TypeError('Failed to fetch https://api.example.test/users/me/cover-letter');
+        attempts += 1;
+        if (attempts === 1) {
+          return jsonResponse(
+            {
+              detail:
+                'Curriculo nao esta pronto para analise. Embeddings do usuario nao encontrados. File "/app/main.py" traceback cv_file object_key chroma_dir vector_store extracted_text_object_key',
+            },
+            502,
+          );
+        }
+        return jsonResponse({
+          texto_resposta: letterText,
+          pdf_url: '/users/me/files/carta-acme.pdf',
+          user_id: 'user-1',
+        });
       },
     });
     const user = userEvent.setup();
@@ -417,8 +549,58 @@ describe('Carta avulsa só com a empresa', () => {
 
     const error = await screen.findByTestId('cover-letter-error');
     expect(error).toHaveTextContent(COVER_LETTER_FAILED);
-    expect(error.textContent).not.toMatch(/https:|cover-letter|example\.test/i);
+    expect(error).toHaveAttribute('aria-live', 'polite');
+    expect(screen.getByTestId('cover-letter-retry')).toHaveTextContent('Tentar de novo');
+    expect(screen.queryByTestId('cover-letter-cv-gate')).not.toBeInTheDocument();
+    expect(error.textContent).not.toMatch(
+      /main\.py|traceback|embedding|curriculo|\/users\/me|cv_file|object_key|chroma_dir|vector_store|extracted_text/i,
+    );
     expect(companyField()).toHaveValue('Empresa Alfa');
+    await waitFor(() => {
+      expect(document.activeElement).toBe(error);
+    });
+
+    await user.click(screen.getByTestId('cover-letter-retry'));
+    expect((await screen.findByTestId('cover-letter-text')).textContent).toBe(letterText);
+    expect(screen.queryByTestId('cover-letter-cv-gate')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('cover-letter-error')).not.toBeInTheDocument();
+    expect(attempts).toBe(2);
+  });
+
+  it('falha de rede preserva o que foi digitado e não pede o CV', async () => {
+    let attempts = 0;
+    const harness = createHarness({
+      coverLetter: () => {
+        attempts += 1;
+        if (attempts === 1) {
+          throw new TypeError(
+            'Failed to fetch https://api.example.test/users/me/cover-letter embeddings cv_file',
+          );
+        }
+        return jsonResponse({
+          texto_resposta: letterText,
+          pdf_url: '/users/me/files/carta-acme.pdf',
+          user_id: 'user-1',
+        });
+      },
+    });
+    const user = userEvent.setup();
+    renderApp(harness.fetchImpl);
+    await login(user);
+    await openCarta(user);
+    await user.type(companyField(), 'Empresa Alfa');
+    await user.click(screen.getByTestId('cover-letter-generate'));
+
+    const error = await screen.findByTestId('cover-letter-error');
+    expect(error).toHaveTextContent(COVER_LETTER_FAILED);
+    expect(screen.getByTestId('cover-letter-retry')).toBeInTheDocument();
+    expect(screen.queryByTestId('cover-letter-cv-gate')).not.toBeInTheDocument();
+    expect(error.textContent).not.toMatch(/https:|cover-letter|example\.test|embedding|cv_file/i);
+    expect(companyField()).toHaveValue('Empresa Alfa');
+
+    await user.click(screen.getByTestId('cover-letter-retry'));
+    expect((await screen.findByTestId('cover-letter-text')).textContent).toBe(letterText);
+    expect(screen.queryByTestId('cover-letter-cv-gate')).not.toBeInTheDocument();
   });
 
   it('429 avisa muitas tentativas e preserva o que foi digitado', async () => {

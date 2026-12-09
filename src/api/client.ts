@@ -22,6 +22,7 @@ import {
   COVER_LETTER_FAILED,
   COVER_LETTER_LOGIN_REQUIRED,
   COVER_LETTER_PATH,
+  coverLetterCompanyToSend,
   parseCoverLetterResponse,
   safeCoverLetterErrorMessage,
 } from './coverLetter';
@@ -741,7 +742,7 @@ export function createApiClient(options: ApiClientOptions) {
     },
 
     async createCoverLetter(empresa: string): Promise<CoverLetterResponse> {
-      const company = empresa.trim();
+      const company = coverLetterCompanyToSend(empresa);
       const token = options.getToken();
       if (!token || !token.trim()) {
         throw new ApiError(401, null, COVER_LETTER_LOGIN_REQUIRED);
