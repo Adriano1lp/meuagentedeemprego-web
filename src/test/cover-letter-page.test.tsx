@@ -306,14 +306,21 @@ describe('Feature: Carta de apresentacao a partir do historico', () => {
   });
 
   it('C3 baixar PDF usa fetch autenticado, blob e revoga a object URL', async () => {
+    const order: string[] = [];
     const createObjectURL = vi.fn(() => 'blob:carta-acme');
-    const revokeObjectURL = vi.fn();
+    const revokeObjectURL = vi.fn(() => {
+      order.push('revoke');
+    });
     Object.assign(URL, { createObjectURL, revokeObjectURL });
     const hrefs: string[] = [];
+    const downloads: string[] = [];
     vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (
       this: HTMLAnchorElement,
     ) {
+      order.push('click');
+      expect(revokeObjectURL).not.toHaveBeenCalled();
       hrefs.push(this.getAttribute('href') ?? this.href);
+      downloads.push(this.download);
     });
 
     const harness = createHarness({
@@ -345,7 +352,14 @@ describe('Feature: Carta de apresentacao a partir do historico', () => {
     expect(authHeader(fileCall.init)).toBe('Bearer jwt-login');
     expect(hasUserIdHeader(fileCall.init)).toBe(false);
     expect(createObjectURL).toHaveBeenCalled();
+    await waitFor(() => {
+      expect(order).toEqual(['click', 'revoke']);
+    });
     expect(revokeObjectURL).toHaveBeenCalledWith('blob:carta-acme');
+    expect(downloads).toEqual(['Carta de apresentação para Acme.pdf']);
+    expect(screen.getByTestId('cover-letter-title').textContent).toBe(
+      'Carta de apresentação para Acme',
+    );
     expect(hrefs.some((href) => href.includes('blob:carta-acme'))).toBe(true);
     expect(hrefs.some((href) => href.includes('/users/me/files/'))).toBe(false);
   });
